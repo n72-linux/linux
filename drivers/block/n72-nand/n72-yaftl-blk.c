@@ -32,8 +32,14 @@
 #include "n72-yaftl-core.h"
 #include "s5l8720-fmss.h"
 
-#define N72_LBA_SIZE	8192		/* the GPT's logical block: one FTL page */
-#define N72_LBA_SECT	(N72_LBA_SIZE / SECTOR_SIZE)
+/*
+ * The GPT's logical block is one FTL page: 8 KiB on the 8 GB model, 4 KiB on
+ * the 32 GB one. Where these are used an n72_nand *nd is in scope.
+ */
+#define N72_LBA_MAX	8192
+#define N72_LBA_SIZE	(nd->lba_size)
+#define N72_LBA_SECT	(nd->lba_size / SECTOR_SIZE)
+#define N72_HAVE_ALL	((u16)GENMASK(N72_LBA_SECT - 1, 0))
 #define N72_MAX_PARTS	4
 #define N72_IMG_BLOCK	4096		/* HFS+ allocation block: what extents are made of */
 #define N72_MAX_EXTENTS	8192
@@ -51,7 +57,7 @@ struct n72_ext {
 struct n72_part {
 	struct gendisk *disk;
 	struct blk_mq_tag_set tags;
-	u64 first_lba, nr_lbas;		/* in 8 KiB LBAs (partitions) */
+	u64 first_lba, nr_lbas;		/* in LBAs of nd->lba_size (partitions) */
 	bool image;			/* the image: mapped through nd->ext[] */
 	struct n72_nand *nd;
 };
@@ -70,6 +76,8 @@ struct n72_wb {
 struct n72_nand {
 	struct device *dev;
 	struct fmss *f;
+	u32 lba_size;			/* one FTL page: 8192 or 4096 */
+	u8 ce_map[VFL_MAX_CE];		/* the VFL's CE index -> the FMSS's CE */
 	struct nand_ops ops;
 	struct vfl vfl;
 	struct yaftl ftl;
@@ -129,21 +137,21 @@ static int n72_write_page(void *ctx, uint32_t ce, uint32_t page, const void *dat
 {
 	struct n72_nand *nd = ctx;
 
-	return fmss_ftl_program(nd->f, ce, page, data, meta) ? -1 : 0;
+	return fmss_ftl_program(nd->f, nd->ce_map[ce], page, data, meta) ? -1 : 0;
 }
 
 static int n72_erase_block(void *ctx, uint32_t ce, uint32_t block)
 {
 	struct n72_nand *nd = ctx;
 
-	return fmss_ftl_erase(nd->f, ce, block) ? -1 : 0;
+	return fmss_ftl_erase(nd->f, nd->ce_map[ce], block) ? -1 : 0;
 }
 
 static int n72_read_page(void *ctx, uint32_t ce, uint32_t page, void *data,
 			 uint8_t meta[NAND_META_BYTES])
 {
 	struct n72_nand *nd = ctx;
-	int ret = fmss_read_page_copy(nd->f, ce, page, data, meta);
+	int ret = fmss_read_page_copy(nd->f, nd->ce_map[ce], page, data, meta);
 
 	if (!ret)
 		return NAND_OK;
@@ -169,7 +177,7 @@ static int n72_wb_complete(struct n72_nand *nd, struct n72_wb *e)
 {
 	u32 s;
 
-	if (e->have == 0xffff)
+	if (e->have == N72_HAVE_ALL)
 		return 0;
 	if (yaftl_read(&nd->ftl, e->lpn, nd->wb_tmp) < 0)
 		return -EIO;
@@ -177,7 +185,7 @@ static int n72_wb_complete(struct n72_nand *nd, struct n72_wb *e)
 		if (!(e->have & BIT(s)))
 			memcpy(e->data + s * SECTOR_SIZE, nd->wb_tmp + s * SECTOR_SIZE,
 			       SECTOR_SIZE);
-	e->have = 0xffff;
+	e->have = N72_HAVE_ALL;
 	nd->st_rmw++;
 	return 0;
 }
@@ -939,10 +947,11 @@ static void n72_restore_work(struct work_struct *w)
 
 int n72_yaftl_attach(struct device *dev, struct fmss *f)
 {
-	static const struct nand_geom geom = {
-		.page_size = 8192, .pages_per_block = 128, .ce_blocks = 4148, .chip_enables = 2,
+	struct nand_geom geom = {
+		.page_size = f->page_size, .pages_per_block = f->ppb, .ce_blocks = f->ce_blocks,
 	};
 	struct n72_nand *nd;
+	u32 ce;
 	int ret;
 
 	nd = devm_kzalloc(dev, sizeof(*nd), GFP_KERNEL);
@@ -950,6 +959,18 @@ int n72_yaftl_attach(struct device *dev, struct fmss *f)
 		return -ENOMEM;
 	nd->dev = dev;
 	nd->f = f;
+	nd->lba_size = f->page_size;
+	if (nd->lba_size != 4096 && nd->lba_size != N72_LBA_MAX)
+		return -EINVAL;
+	for (ce = 0; ce < FMSS_NCE; ce++) {
+		if (!(f->ce_bitmap & BIT(ce)))
+			continue;
+		if (geom.chip_enables == VFL_MAX_CE) {
+			dev_err(dev, "CE bitmap %#x: at most %d CEs\n", f->ce_bitmap, VFL_MAX_CE);
+			return -ENODEV;
+		}
+		nd->ce_map[geom.chip_enables++] = ce;
+	}
 	mutex_init(&nd->lock);
 	INIT_DELAYED_WORK(&nd->wb_work, n72_wb_work);
 	nd->page_lpn = U32_MAX;

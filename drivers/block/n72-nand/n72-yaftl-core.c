@@ -181,7 +181,12 @@ static int yaftl_use_cxt(struct yaftl *y, uint32_t blk, uint32_t *offered_pct)
 		LOG(y->ops, "yaftl: control block %u does not begin with a context\n", blk);
 		return -1;
 	}
-	y->total_pages = yaftl_logical_pages(y, le32(y->pagebuf + YAFTL_CXT_INDEX_BLOCKS));
+	if (le32(y->pagebuf + YAFTL_CXT_INDEX_BLOCKS) != y->index_budget) {
+		LOG(y->ops, "yaftl: the context allows %u index blocks (geometry: %u)\n",
+		    le32(y->pagebuf + YAFTL_CXT_INDEX_BLOCKS), y->index_budget);
+		y->index_budget = le32(y->pagebuf + YAFTL_CXT_INDEX_BLOCKS);
+	}
+	y->total_pages = yaftl_logical_pages(y, y->index_budget);
 
 	slot = yaftl_clean_slot(y, blk);
 	if (slot == YAFTL_VPN_NONE) {
@@ -219,6 +224,13 @@ int yaftl_open(struct yaftl *y, struct vfl *v, int allow_restore)
 	y->ctrl_block_page_offset = ceil_div(y->toc_array_len * 4, y->page_size) +
 		ceil_div(y->num_blocks, y->page_size) + 3 * counts16 + counts32 +
 		2 * y->toc_pages_per_block + 2;
+	/*
+	 * iOS's index budget (numIBlocks): three blocks for every block a full
+	 * set of index pages takes. 3 on the 8 GB model (488 index pages of
+	 * 2048 entries), 24 on the 32 GB one (7808 of 1024). A context's own
+	 * figure wins.
+	 */
+	y->index_budget = 3 * ceil_div(y->toc_array_len, y->stripe_pages - y->toc_pages_per_block);
 
 	y->pagebuf = ops->alloc(y->page_size);
 	y->toc_index_page = ops->alloc(y->toc_array_len * sizeof(uint32_t));
@@ -253,7 +265,7 @@ int yaftl_open(struct yaftl *y, struct vfl *v, int allow_restore)
 
 	/* no clean context: the map has to come from a scan of the blocks */
 	if (!y->total_pages)
-		y->total_pages = yaftl_logical_pages(y, 3);
+		y->total_pages = yaftl_logical_pages(y, y->index_budget);
 	y->pages_available = (uint32_t)DIV64((uint64_t)99 * (y->total_pages - 1), 100);
 	if (!allow_restore)
 		return 1;
@@ -716,7 +728,8 @@ out:
  *    restore itself YAFTL_Open makes room for every range (totalPages /
  *    tocEntriesPerPage + 1 caches), so a larger limit should be fine
  *    too, but that is untried.
- *  - At most three index blocks (iOS's own budget, numIBlocks).
+ *  - At most index_budget index blocks (iOS's own budget, numIBlocks: 3 on
+ *    the 8 GB model, 24 on the 32 GB one).
  *  - No clean context: a context iOS left is spoiled first, as iOS does
  *    when it mounts.
  *
@@ -881,8 +894,9 @@ int yaftl_prepare_write(struct yaftl *y)
 		return 0;
 	if (!y->l2v || !y->valid || !ops->write_page || !ops->erase_block)
 		return YAFTL_EROFS;
-	if (y->index_blocks > 3) {
-		LOG(ops, "yaftl: %u index blocks: not writing to this\n", y->index_blocks);
+	if (y->index_blocks > y->index_budget) {
+		LOG(ops, "yaftl: %u index blocks of %u allowed: not writing to this\n",
+		    y->index_blocks, y->index_budget);
 		return YAFTL_EROFS;
 	}
 
@@ -987,10 +1001,10 @@ static int yaftl_index_new_block(struct yaftl *y)
 	uint32_t b;
 	int ret;
 
-	for (b = 0; b < y->num_blocks && y->index_blocks >= 3; b++)
+	for (b = 0; b < y->num_blocks && y->index_blocks >= y->index_budget; b++)
 		yaftl_index_reap(y, b);
-	if (y->index_blocks >= 3)
-		return yaftl_fail(y, "a fourth index block: have", y->index_blocks);
+	if (y->index_blocks >= y->index_budget)
+		return yaftl_fail(y, "an index block over the budget: have", y->index_blocks);
 	ret = yaftl_alloc_block(y, YBS_INDEX, &b);
 	if (ret)
 		return ret;
@@ -1002,21 +1016,26 @@ static int yaftl_index_new_block(struct yaftl *y)
 }
 
 /*
- * Two index blocks at most stay: what the oldest still holds moves to the
- * open one (which was new when this began, and has more room than the old
- * one has current pages), then the old one is erased.
+ * One block under the budget at most stays (two on the 8 GB model): what
+ * the closed index block with the fewest current pages still holds (the
+ * oldest of those) moves to the open one, then that block is erased. The
+ * open one was new when this began, and has room for it: there are at
+ * most toc_array_len current index pages, and the fewest any of the
+ * budget - 2 or more closed blocks holds is under a block's worth (8 GB:
+ * 488 / 2 < 511; 32 GB: 7808 / 22 < 1023).
  */
 static int yaftl_index_trim(struct yaftl *y)
 {
 	uint32_t b, t;
 	int ret;
 
-	while (y->index_blocks > 2 && y->iblk.blk != YAFTL_VPN_NONE) {
+	while (y->index_blocks > y->index_budget - 1 && y->iblk.blk != YAFTL_VPN_NONE) {
 		uint32_t old = YAFTL_VPN_NONE;
 
 		for (b = 0; b < y->num_blocks; b++)
 			if (y->block_status[b] == YBS_INDEX && b != y->iblk.blk &&
-			    (old == YAFTL_VPN_NONE || y->blk_usn[b] < y->blk_usn[old]))
+			    (old == YAFTL_VPN_NONE || y->ivalid[b] < y->ivalid[old] ||
+			     (y->ivalid[b] == y->ivalid[old] && y->blk_usn[b] < y->blk_usn[old])))
 				old = b;
 		if (old == YAFTL_VPN_NONE)
 			break;

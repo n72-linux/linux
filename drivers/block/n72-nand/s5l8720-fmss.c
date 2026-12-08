@@ -156,6 +156,61 @@ int fmss_fmc_wait(struct fmss *f, u32 bit)
 	return ret;
 }
 
+/* READ ID of one CE with the CPU: 0 and @id, or a timeout (then the FMSS is reset). */
+int fmss_direct_readid(struct fmss *f, unsigned int ce, u8 id[8])
+{
+	u32 ctrl0 = FMCTRL0_IDTIMING | FMCTRL0_ON | FMCTRL0_CE(ce);
+	u32 w0, w1, v;
+	int ret;
+
+	/* command prologue (minus CS-only registers) */
+	fmss_wr(f, FMCTRL1, FMCTRL1_SEQCFG);
+	fmss_wr(f, FMCSTAT, FMCSTAT_ALL);
+
+	/* RESET this CE first */
+	fmss_wr(f, FMCTRL0, ctrl0);
+	fmss_wr(f, FMCMD, NAND_CMD_RESET);
+	ret = fmss_fmc_wait(f, FMCSTAT_CMD);
+	if (ret)
+		goto out;
+	usleep_range(1000, 2000);	/* tRST */
+
+	fmss_wr(f, FMCMD, NAND_CMD_READID);
+	ret = fmss_fmc_wait(f, FMCSTAT_CMD);
+	if (ret)
+		goto out;
+	fmss_wr(f, FMANUM, 0);
+	fmss_wr(f, FMADDR0, 0);
+	fmss_wr(f, FMCTRL1, FMCTRL1_SENDADDR);
+	ret = fmss_fmc_wait(f, FMCSTAT_ADDR);
+	if (ret)
+		goto out;
+	fmss_wr(f, FMDNUM, 7);
+	fmss_wr(f, FMUNIT, 0x10);
+	fmss_wr(f, FMCTRL1, FMCTRL1_READFIFO);
+	ret = fmss_fmc_wait(f, FMCSTAT_XFER);
+	if (ret)
+		goto out;
+	fmss_wr(f, FMFIFOSTAT, 0x82);
+	ret = readl_poll_timeout_atomic(f->base + FMFIFOSTAT, v, !(v & 2),
+					FMSS_POLL_US, FMSS_POLL_TOTAL_US);
+	if (ret)
+		goto out;
+	w0 = fmss_rd(f, FMRXDATA0);
+	w1 = fmss_rd(f, FMRXDATA1);
+	put_unaligned_le32(w0, id);
+	put_unaligned_le32(w1, id + 4);
+out:
+	/* deselect: clear CE bits, keep timing and enable */
+	fmss_wr(f, FMCTRL0, ctrl0 & ~FMCTRL0_CE_MASK);
+	if (ret) {
+		dev_warn(f->dev, "direct read ID CE%u timed out, FMCSTAT %#x\n",
+			 ce, fmss_rd(f, FMCSTAT));
+		fmss_hw_reset(f);
+	}
+	return ret;
+}
+
 /* --- sequencer ------------------------------------------------------------ */
 
 static irqreturn_t fmss_irq(int irq, void *dev_id)
@@ -267,6 +322,23 @@ int fmss_run(struct fmss *f, const struct fmss_seq *seq, u32 *status)
 #define LIST_META	8
 #define LIST_WORDS	12
 
+/*
+ * The ECC engine's settings for programs #0 (read) and #1 (program), as
+ * iOS's AppleS5L8720XFMSS sets them: CSGENR(0xb) the data sectors' mode
+ * (bit 0 decode, bit 1 encode, bit 2 16-bit BCH), CSGENR(0xc) the metadata
+ * codeword's, CSGENR(0xd) and (0xe) its lengths (parity bytes + 9, - 1).
+ */
+static void fmss_ecc_regs(struct fmss *f, bool encode)
+{
+	u32 mode = (f->ecc16 ? 4 : 0) | (encode ? 2 : 1);
+	u32 parity = f->ecc16 ? 26 : 13;
+
+	fmss_wr(f, CSGENR(0xb), mode);
+	fmss_wr(f, CSGENR(0xc), 0xa00 | mode);
+	fmss_wr(f, CSGENR(0xd), parity + 9);
+	fmss_wr(f, CSGENR(0xe), parity - 1);
+}
+
 int fmss_read_page(struct fmss *f, u32 ce, u32 page)
 {
 	u32 *l = f->lists;
@@ -292,10 +364,7 @@ int fmss_read_page(struct fmss *f, u32 ce, u32 page)
 	fmss_wr(f, CSGENR(8), lower_32_bits(f->lists_dma + LIST_CHUNK * 4));
 	fmss_wr(f, CSGENR(9), 0);
 	fmss_wr(f, CSGENR(0xa), f->chunks);
-	fmss_wr(f, CSGENR(0xb), 1);			/* 8-bit BCH */
-	fmss_wr(f, CSGENR(0xc), 0xa01);
-	fmss_wr(f, CSGENR(0xd), 0x16);
-	fmss_wr(f, CSGENR(0xe), 0x0c);
+	fmss_ecc_regs(f, false);
 	fmss_wr(f, CSGENR(0x13), f->read_timing);
 
 	ret = fmss_run(f, &f->seq_read, &st);
@@ -420,22 +489,30 @@ static int fmss_load_seq(struct fmss *f, struct fmss_seq *s, const char *name)
  * erasing it, so an unused one can be tested on safely.
  */
 #define FMSS_WRITE_TIMING	0x00011000	/* write setup 1, hold 1 (DT) */
-#define FMSS_RESERVE_FIRST	3904		/* 2 x reserved_block_pool_start */
-#define FMSS_RESERVE_END	4140		/* 4140-4147: special pages, never */
-#define FMSS_PPB		128
+#define FMSS_RESERVE_FIRST	3904		/* 2 x reserved_block_pool_start (8 GB) */
+#define FMSS_SPECIAL_BLOCKS	8		/* a CE's last 8 blocks: special pages, never */
+
+/* The first of a CE's special blocks (4140 on the 8 GB model). */
+static u32 fmss_special_first(struct fmss *f)
+{
+	return f->ce_blocks - FMSS_SPECIAL_BLOCKS;
+}
 
 #ifdef CONFIG_BLK_DEV_N72_NAND_DEBUG
 static char *write_allow = "";
 module_param(write_allow, charp, 0600);
 MODULE_PARM_DESC(write_allow, "ce:block,... the only NAND blocks the raw test files may erase or program");
 
-static bool fmss_write_allowed(u32 ce, u32 block)
+static bool fmss_write_allowed(struct fmss *f, u32 ce, u32 block)
 {
 	const char *p = write_allow;
 	u32 c, b;
 	int n;
 
-	if (block < FMSS_RESERVE_FIRST || block >= FMSS_RESERVE_END)
+	/* the reserve pool's place is only known for the 8 GB layout */
+	if (f->ce_blocks != 4148)
+		return false;
+	if (block < FMSS_RESERVE_FIRST || block >= fmss_special_first(f))
 		return false;
 	while (p && *p) {
 		if (sscanf(p, "%u:%u%n", &c, &b, &n) != 2)
@@ -450,7 +527,7 @@ static bool fmss_write_allowed(u32 ce, u32 block)
 	return false;
 }
 #else
-static bool fmss_write_allowed(u32 ce, u32 block)
+static bool fmss_write_allowed(struct fmss *f, u32 ce, u32 block)
 {
 	return false;
 }
@@ -475,8 +552,8 @@ static int fmss_write_prepare(struct fmss *f, u32 ce, u32 block, bool for_ftl)
 
 	if (ce >= FMSS_NCE || !(f->ce_bitmap & BIT(ce)))
 		return -EINVAL;
-	if (for_ftl ? (!ftl_write || block <= 4 || block >= FMSS_RESERVE_END)
-		    : !fmss_write_allowed(ce, block)) {
+	if (for_ftl ? (!ftl_write || block <= 4 || block >= fmss_special_first(f))
+		    : !fmss_write_allowed(f, ce, block)) {
 		dev_warn(f->dev, "write to CE%u block %u refused (%s)\n", ce, block,
 			 for_ftl ? "ftl_write off or reserved block" : "not in write_allow");
 		return -EPERM;
@@ -507,7 +584,7 @@ int fmss_erase_block(struct fmss *f, u32 ce, u32 block, bool for_ftl)
 	 * (Passing a mask here selects the wrong chip: 1 means CE1.)
 	 */
 	f->wlist[0] = ce;
-	f->wlist[1] = block * FMSS_PPB;		/* address list: the block's first page */
+	f->wlist[1] = block * f->ppb;		/* address list: the block's first page */
 	wmb();
 	fmss_wr(f, CSGENR(3), lower_32_bits(f->wlist_dma + 4));
 	fmss_wr(f, CSGENR(4), lower_32_bits(f->wlist_dma));
@@ -523,13 +600,13 @@ int fmss_erase_block(struct fmss *f, u32 ce, u32 block, bool for_ftl)
 
 /*
  * Program one page with program #1 from f->data and 12 metadata bytes,
- * ECC encoded by the FMSS (8-bit BCH, as iOS writes).
+ * ECC encoded by the FMSS (8- or 16-bit BCH, as iOS writes).
  */
 int fmss_program_page(struct fmss *f, u32 ce, u32 page, const u8 *meta,
 		      bool for_ftl)
 {
 	u32 *l = f->wlist, i, st = 0;
-	int ret = fmss_write_prepare(f, ce, page / FMSS_PPB, for_ftl);
+	int ret = fmss_write_prepare(f, ce, page / f->ppb, for_ftl);
 
 	if (ret)
 		return ret;
@@ -547,10 +624,7 @@ int fmss_program_page(struct fmss *f, u32 ce, u32 page, const u8 *meta,
 	fmss_wr(f, CSGENR(7), lower_32_bits(f->wlist_dma + 8 * 4));
 	fmss_wr(f, CSGENR(8), lower_32_bits(f->wlist_dma + 4 * 4));
 	fmss_wr(f, CSGENR(0xa), f->chunks);
-	fmss_wr(f, CSGENR(0xb), 2);		/* 8-bit BCH, encode */
-	fmss_wr(f, CSGENR(0xc), 0xa02);
-	fmss_wr(f, CSGENR(0xd), 0x16);
-	fmss_wr(f, CSGENR(0xe), 0x0c);
+	fmss_ecc_regs(f, true);
 	fmss_wr(f, CSGENR(0x12), FMSS_WRITE_TIMING);
 	fmss_wr(f, CSGENR(0x1d), 0);		/* only for the 0x78 path */
 	fmss_wr(f, CSGENR(0x1e), 0);		/* plain 70 status */
@@ -691,6 +765,111 @@ static const struct file_operations fmss_raw_fops = {
 	.llseek = default_llseek,
 };
 
+/* --- what flash this is -------------------------------------------------- */
+
+/*
+ * The geometry by READ ID bytes 0-3, as the VFL lays the flash out. The
+ * 8 GB MC model has two 4148-block chips of 8 KiB pages; the 32 GB MB model
+ * eight CEs of two dies each, 4 KiB pages with 218 spare bytes and so 16-bit
+ * BCH (found by reading, below). The chip's page size wins over the tree's.
+ */
+static const struct {
+	u32 id;
+	u32 ces;
+	u32 ce_blocks;
+	u32 ppb;
+	u32 page_size;
+} fmss_chips[] = {
+	{ 0x3294d798, 2, 4148, 128, 8192 },	/* 8 GB (MC086): Toshiba */
+	{ 0xba95d798, 8, 8192, 128, 4096 },	/* 32 GB (MB533): Toshiba, 2 dies a CE, 4 KiB + 218 */
+};
+
+/*
+ * What the device tree cannot know, as the same tree boots every N72:
+ *  - the CEs, blocks per CE and pages per block: by CE0's chip ID, unless the
+ *    tree gives them (the CE bitmap is only widened, and only to CEs that
+ *    answer READ ID as CE0 does);
+ *  - the ECC: the one that reads the first written VFL context page on CE0
+ *    (page 0 of blocks 1-8) cleanly, unless the tree gives it (apple,ecc-bits).
+ */
+static void fmss_detect(struct fmss *f, bool ecc_fixed)
+{
+	u8 id0[8], id[8];
+	u32 ce, ces = 0, want, i, st, p;
+	int ret;
+
+	fmss_lock(f);
+	ret = fmss_direct_readid(f, 0, id0);
+	if (!ret && memchr_inv(id0, 0xff, 6) && memchr_inv(id0, 0x00, 6))
+		f->chip_id = get_unaligned_le32(id0);
+	fmss_unlock(f);
+
+	for (i = 0; i < ARRAY_SIZE(fmss_chips); i++) {
+		if (fmss_chips[i].id != f->chip_id)
+			continue;
+		ces = fmss_chips[i].ces;
+		if (!f->ce_blocks)
+			f->ce_blocks = fmss_chips[i].ce_blocks;
+		if (!f->ppb)
+			f->ppb = fmss_chips[i].ppb;
+		if (f->page_size != fmss_chips[i].page_size) {
+			dev_info(f->dev, "%u-byte pages, not %u\n", fmss_chips[i].page_size,
+				 f->page_size);
+			f->page_size = fmss_chips[i].page_size;
+			f->chunks = f->page_size / FMSS_CHUNK;
+		}
+	}
+	if (f->chip_id)
+		dev_info(f->dev, "NAND ID %6phN\n", id0);
+	if (!ces) {
+		dev_warn(f->dev, "NAND ID %#x not known: the device tree's geometry\n", f->chip_id);
+	} else if (hweight32(f->ce_bitmap) < ces) {
+		want = GENMASK(ces - 1, 0);
+		fmss_lock(f);
+		for (ce = 1; ce < ces; ce++) {
+			fmss_hw_reset(f);
+			if (fmss_direct_readid(f, ce, id) || memcmp(id, id0, 6))
+				want &= ~BIT(ce);
+		}
+		fmss_hw_reset(f);
+		fmss_unlock(f);
+		if (want == GENMASK(ces - 1, 0) && (want & f->ce_bitmap) == f->ce_bitmap) {
+			dev_info(f->dev, "CE bitmap %#x -> %#x\n", f->ce_bitmap, want);
+			f->ce_bitmap = want;
+		} else {
+			dev_warn(f->dev, "only CEs %#x answer as CE0: CE bitmap %#x kept\n",
+				 want, f->ce_bitmap);
+		}
+	}
+	if (!f->ce_blocks)
+		f->ce_blocks = 4148;
+	if (!f->ppb)
+		f->ppb = 128;
+
+	if (ecc_fixed || !f->fw_ok)
+		return;
+	fmss_lock(f);
+	for (p = f->ppb; p <= 8 * f->ppb; p += f->ppb) {
+		f->ecc16 = false;
+		ret = fmss_read_page(f, 0, p);
+		if (ret != -EIO && ret != -EBADMSG) {
+			if (ret == -ENODATA)
+				continue;	/* blank: try the next block */
+			break;			/* reads with 8-bit BCH */
+		}
+		st = f->last_status;
+		f->ecc16 = true;
+		ret = fmss_read_page(f, 0, p);
+		if (!ret) {
+			dev_info(f->dev, "16-bit BCH: page %u reads (8-bit status %#x, 16-bit %#x)\n",
+				 p, st, f->last_status);
+			break;
+		}
+		f->ecc16 = false;
+	}
+	fmss_unlock(f);
+}
+
 /* --- probe ---------------------------------------------------------------- */
 
 static void fmss_unprepare(void *data)
@@ -705,7 +884,7 @@ static int fmss_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
 	struct fmss *f;
-	u32 setup = 1, hold = 1, dccycle = 2;
+	u32 setup = 1, hold = 1, dccycle = 2, ecc_bits = 0;
 	int ret;
 
 	f = devm_kzalloc(dev, sizeof(*f), GFP_KERNEL);
@@ -733,12 +912,13 @@ static int fmss_probe(struct platform_device *pdev)
 	f->read_timing = FMCTRL0_SETUP(setup) | FMCTRL0_HOLD(hold) |
 			 FMCTRL0_DCCYCLE(dccycle);
 	of_property_read_u32(np, "apple,expected-readid", &f->expected_id);
-	{
-		u32 blocks = 4148, ppb = 128;
-
-		of_property_read_u32(np, "apple,blocks-per-ce", &blocks);
-		of_property_read_u32(np, "apple,pages-per-block", &ppb);
-		f->pages_per_ce = blocks * ppb;
+	f->ce_blocks = 0;	/* 0: by chip ID, see fmss_detect() */
+	of_property_read_u32(np, "apple,blocks-per-ce", &f->ce_blocks);
+	of_property_read_u32(np, "apple,pages-per-block", &f->ppb);
+	if (!of_property_read_u32(np, "apple,ecc-bits", &ecc_bits)) {
+		if (ecc_bits != 8 && ecc_bits != 16)
+			return -EINVAL;
+		f->ecc16 = ecc_bits == 16;
 	}
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
@@ -795,11 +975,14 @@ static int fmss_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	fmss_detect(f, ecc_bits != 0);
+	f->pages_per_ce = f->ce_blocks * f->ppb;
+
 	if (f->fw_ok && n72_yaftl_attach(dev, f))
 		dev_warn(dev, "FTL disks not available\n");
 
-	dev_info(dev, "S5L8720 FMSS; CE bitmap %#x, %u-byte pages, timing %#x, sequencer %s\n",
-		 f->ce_bitmap, f->page_size, f->read_timing,
+	dev_info(dev, "S5L8720 FMSS; CE bitmap %#x, %u blocks of %u %u-byte pages a CE, %u-bit ECC, timing %#x, sequencer %s\n",
+		 f->ce_bitmap, f->ce_blocks, f->ppb, f->page_size, f->ecc16 ? 16 : 8, f->read_timing,
 		 f->fw_ok ? "firmware loaded" : "disabled (no firmware)");
 	return 0;
 }

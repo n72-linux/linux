@@ -29,15 +29,23 @@ static int vfl_cxt_intact(const uint8_t *cxt)
 	return sum == le32(cxt + VFL_CXT_SUM) || x != le32(cxt + VFL_CXT_XOR);
 }
 
-/* [V8] The physical block, on its CE, of block @vblock of virtual bank @vbank. */
+/*
+ * [V8] The physical block, on its CE, of block @vblock of virtual bank @vbank:
+ * with two banks a CE (0x150011) they take turns block by block; with one
+ * (0x10001) the bank is the CE.
+ */
 static uint32_t vfl_bank_block(const struct nand_geom *g, uint32_t vbank, uint32_t vblock)
 {
+	if (g->ce_banks == 1)
+		return vblock;
 	return 2 * vblock + (vbank / g->chip_enables) % 2;
 }
 
 /* [V9] The reserve block that entry @idx of a pool map is about. */
 static uint32_t vfl_pool_block(const struct vfl *v, uint32_t idx)
 {
+	if (v->g.ce_banks == 1)
+		return v->pool_start + idx;
 	return 2 * (v->pool_start + idx % v->reserved_per_bank) +
 	       (idx / v->reserved_per_bank) % 2;
 }
@@ -280,13 +288,25 @@ int vfl_open(struct vfl *v, const struct nand_ops *ops, const struct nand_geom *
 	v->pool_start = le16(top + VFL_CXT_POOL_START);
 	for (i = 0; i < 3; i++)
 		v->ftl_ctrl[i] = le16(top + VFL_CXT_FTL_CTRL + 2 * i);
+	for (ce = 0; ce < g->chip_enables; ce++)
+		LOG(ops, "vfl: CE%u: generation %u, %u FTL blocks a bank, pool from %u, control blocks %u %u %u, vendor 0x%x\n",
+		    ce, le32(cxt[ce] + VFL_CXT_GENERATION), le16(cxt[ce] + VFL_CXT_FTL_BLOCKS),
+		    le16(cxt[ce] + VFL_CXT_POOL_START), le16(cxt[ce] + VFL_CXT_FTL_CTRL),
+		    le16(cxt[ce] + VFL_CXT_FTL_CTRL + 2), le16(cxt[ce] + VFL_CXT_FTL_CTRL + 4),
+		    le32(cxt[ce] + VFL_CXT_VENDOR));
 
-	if (le32(top + VFL_CXT_VENDOR) != 0x150011) {			/* [V8] */
-		LOG(ops, "vfl: vendor type 0x%x: only 0x150011 is known here\n",
+	switch (le32(top + VFL_CXT_VENDOR)) {				/* [V8] */
+	case 0x150011:
+		v->g.ce_banks = 2;
+		break;
+	case 0x10001:
+		v->g.ce_banks = 1;
+		break;
+	default:
+		LOG(ops, "vfl: vendor type 0x%x: only 0x150011 and 0x10001 are known here\n",
 		    le32(top + VFL_CXT_VENDOR));
 		goto out;
 	}
-	v->g.ce_banks = 2;
 	v->g.banks = v->g.chip_enables * v->g.ce_banks;
 	v->g.stripe_pages = v->g.pages_per_block * v->g.banks;
 	v->g.bank_blocks = v->g.ce_blocks / v->g.ce_banks;

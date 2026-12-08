@@ -45,15 +45,15 @@ struct nand_ops {
 };
 
 struct nand_geom {
-	uint32_t page_size;		/* 8192 */
-	uint32_t pages_per_block;	/* 128 */
-	uint32_t ce_blocks;		/* blocks per chip enable, 4148 */
-	uint32_t chip_enables;		/* 2 */
+	uint32_t page_size;		/* 8192 (8 GB), 4096 (32 GB) */
+	uint32_t pages_per_block;	/* 128 (both 8 GB and 32 GB) */
+	uint32_t ce_blocks;		/* blocks per chip enable: 4148 (8 GB), 8192 (32 GB) */
+	uint32_t chip_enables;		/* 2 (8 GB), 8 (32 GB) */
 	/* derived in vfl_open() from the vendor type */
-	uint32_t ce_banks;		/* 2 for vendor 0x150011 */
-	uint32_t banks;			/* chip_enables * ce_banks = 4 */
-	uint32_t stripe_pages;		/* pages_per_block * banks = 512 */
-	uint32_t bank_blocks;		/* ce_blocks / ce_banks = 2074 */
+	uint32_t ce_banks;		/* 2 for vendor 0x150011, 1 for 0x10001 */
+	uint32_t banks;			/* chip_enables * ce_banks: 4 (8 GB), 8 (32 GB) */
+	uint32_t stripe_pages;		/* pages_per_block * banks: 512 (8 GB), 1024 (32 GB) */
+	uint32_t bank_blocks;		/* ce_blocks / ce_banks: 2074 (8 GB), 8192 (32 GB) */
 };
 
 /*
@@ -89,14 +89,14 @@ struct yaftl_spare {
 #define VFL_CXT_FTL_BLOCKS	0x696	/* u16: blocks per bank the FTL has (1952) */
 #define VFL_CXT_POOL_START	0x698	/* u16: where in a bank the reserve pool starts (1952) */
 #define VFL_CXT_FTL_CTRL	0x69a	/* u16[3]: the FTL's control blocks */
-#define VFL_CXT_VENDOR		0x6da	/* u32: how banks lie on a CE (0x150011) */
+#define VFL_CXT_VENDOR		0x6da	/* u32: how banks lie on a CE (0x150011, 0x10001) */
 #define VFL_CXT_VERSION		0x7f4	/* u32, at most 2 */
 #define VFL_CXT_SUM		0x7f8	/* u32 */
 #define VFL_CXT_XOR		0x7fc	/* u32 */
 
 #define VFL_POOL_FREE		0xfff0	/* pool map: the reserve block is not in use */
 
-#define VFL_MAX_CE 2
+#define VFL_MAX_CE 8
 
 /* stand_in[] values that are not block numbers */
 #define VFL_GOOD	0xffff		/* the block is used as it is */
@@ -199,6 +199,7 @@ struct yaftl {
 	uint8_t *block_status;		/* [num_blocks] from the cxt (clean) or scan */
 	uint32_t *erase_count;		/* [num_blocks] (clean only) */
 	uint32_t index_blocks, user_blocks, free_blocks;	/* from scan */
+	uint32_t index_budget;		/* numIBlocks: index blocks iOS allows, 3 (8 GB) or 24 (32 GB) */
 	uint32_t max_usn;		/* highest usn seen (scan) or written */
 	uint8_t *pagebuf;
 

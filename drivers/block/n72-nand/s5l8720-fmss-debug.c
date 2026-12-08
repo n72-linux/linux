@@ -12,60 +12,6 @@
 
 #include "s5l8720-fmss.h"
 
-static int fmss_direct_readid(struct fmss *f, unsigned int ce, u8 id[8])
-{
-	u32 ctrl0 = FMCTRL0_IDTIMING | FMCTRL0_ON | FMCTRL0_CE(ce);
-	u32 w0, w1, v;
-	int ret;
-
-	/* command prologue (minus CS-only registers) */
-	fmss_wr(f, FMCTRL1, FMCTRL1_SEQCFG);
-	fmss_wr(f, FMCSTAT, FMCSTAT_ALL);
-
-	/* RESET this CE first */
-	fmss_wr(f, FMCTRL0, ctrl0);
-	fmss_wr(f, FMCMD, NAND_CMD_RESET);
-	ret = fmss_fmc_wait(f, FMCSTAT_CMD);
-	if (ret)
-		goto out;
-	usleep_range(1000, 2000);	/* tRST */
-
-	fmss_wr(f, FMCMD, NAND_CMD_READID);
-	ret = fmss_fmc_wait(f, FMCSTAT_CMD);
-	if (ret)
-		goto out;
-	fmss_wr(f, FMANUM, 0);
-	fmss_wr(f, FMADDR0, 0);
-	fmss_wr(f, FMCTRL1, FMCTRL1_SENDADDR);
-	ret = fmss_fmc_wait(f, FMCSTAT_ADDR);
-	if (ret)
-		goto out;
-	fmss_wr(f, FMDNUM, 7);
-	fmss_wr(f, FMUNIT, 0x10);
-	fmss_wr(f, FMCTRL1, FMCTRL1_READFIFO);
-	ret = fmss_fmc_wait(f, FMCSTAT_XFER);
-	if (ret)
-		goto out;
-	fmss_wr(f, FMFIFOSTAT, 0x82);
-	ret = readl_poll_timeout_atomic(f->base + FMFIFOSTAT, v, !(v & 2),
-					FMSS_POLL_US, FMSS_POLL_TOTAL_US);
-	if (ret)
-		goto out;
-	w0 = fmss_rd(f, FMRXDATA0);
-	w1 = fmss_rd(f, FMRXDATA1);
-	put_unaligned_le32(w0, id);
-	put_unaligned_le32(w1, id + 4);
-out:
-	/* deselect: clear CE bits, keep timing and enable */
-	fmss_wr(f, FMCTRL0, ctrl0 & ~FMCTRL0_CE_MASK);
-	if (ret) {
-		dev_warn(f->dev, "direct read ID CE%u timed out, FMCSTAT %#x\n",
-			 ce, fmss_rd(f, FMCSTAT));
-		fmss_hw_reset(f);
-	}
-	return ret;
-}
-
 /* reset program (#5) then read-ID program (#4) into idbuf[8][8] */
 static int fmss_seq_readid(struct fmss *f)
 {

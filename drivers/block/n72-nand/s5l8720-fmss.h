@@ -106,6 +106,15 @@ struct fmss {
 	u32 chunks;		/* page_size / 2048 */
 	u32 read_timing;	/* FMCTRL0 timing bits, from DT */
 	u32 expected_id;
+	u32 chip_id;		/* READ ID bytes 0-3 of CE0, 0 if not read */
+	u32 ce_blocks;		/* blocks per CE (4148 on the 8 GB MC model) */
+	u32 ppb;		/* pages per block (128 on both the 8 and 32 GB models) */
+	/*
+	 * 16-bit BCH: 26 parity bytes a 512-byte sector instead of 13. iOS
+	 * picks it when the spare area holds 26 * sectors + 10 bytes, as on
+	 * the 16/32 GB MB models.
+	 */
+	bool ecc16;
 
 	struct fmss_seq seq_reset, seq_readid, seq_read;
 	bool fw_ok;
@@ -146,6 +155,7 @@ void fmss_lock(struct fmss *f);
 void fmss_unlock(struct fmss *f);
 int fmss_hw_reset(struct fmss *f);
 int fmss_fmc_wait(struct fmss *f, u32 bit);
+int fmss_direct_readid(struct fmss *f, unsigned int ce, u8 id[8]);
 int fmss_run(struct fmss *f, const struct fmss_seq *seq, u32 *status);
 int fmss_read_page(struct fmss *f, u32 ce, u32 page);
 int fmss_erase_block(struct fmss *f, u32 ce, u32 block, bool for_ftl);
