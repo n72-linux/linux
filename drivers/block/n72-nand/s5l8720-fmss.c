@@ -246,8 +246,6 @@ int fmss_run(struct fmss *f, const struct fmss_seq *seq, u32 *status)
 		*status = st;
 	if (st & CSSTATUS_UECC)
 		return -EBADMSG;
-	if (st & CSSTATUS_BADMEDIA)
-		return -EIO;
 	if ((st & 0x2000ffff) == CSSTATUS_BLANK)
 		return -ENODATA;
 	return 0;
@@ -700,6 +698,87 @@ static void fmss_unprepare(void *data)
 	clk_bulk_unprepare(f->nclks, f->clks);
 }
 
+int fmss_direct_readid(struct fmss *f, unsigned int ce, u8 id[8])
+{
+	u32 ctrl0 = FMCTRL0_IDTIMING | FMCTRL0_ON | FMCTRL0_CE(ce);
+	u32 w0, w1, v;
+	int ret;
+
+	fmss_wr(f, FMCTRL1, FMCTRL1_SEQCFG);
+	fmss_wr(f, FMCSTAT, FMCSTAT_ALL);
+	fmss_wr(f, FMCTRL0, ctrl0);
+	fmss_wr(f, FMCMD, NAND_CMD_RESET);
+	ret = fmss_fmc_wait(f, FMCSTAT_CMD);
+	if (ret)
+		goto out;
+	usleep_range(1000, 2000);
+	fmss_wr(f, FMCMD, NAND_CMD_READID);
+	ret = fmss_fmc_wait(f, FMCSTAT_CMD);
+	if (ret)
+		goto out;
+	fmss_wr(f, FMANUM, 0);
+	fmss_wr(f, FMADDR0, 0);
+	fmss_wr(f, FMCTRL1, FMCTRL1_SENDADDR);
+	ret = fmss_fmc_wait(f, FMCSTAT_ADDR);
+	if (ret)
+		goto out;
+	fmss_wr(f, FMDNUM, 7);
+	fmss_wr(f, FMUNIT, 0x10);
+	fmss_wr(f, FMCTRL1, FMCTRL1_READFIFO);
+	ret = fmss_fmc_wait(f, FMCSTAT_XFER);
+	if (ret)
+		goto out;
+	fmss_wr(f, FMFIFOSTAT, 0x82);
+	ret = readl_poll_timeout_atomic(f->base + FMFIFOSTAT, v, !(v & 2),
+					FMSS_POLL_US, FMSS_POLL_TOTAL_US);
+	if (ret)
+		goto out;
+	w0 = fmss_rd(f, FMRXDATA0);
+	w1 = fmss_rd(f, FMRXDATA1);
+	put_unaligned_le32(w0, id);
+	put_unaligned_le32(w1, id + 4);
+out:
+	fmss_wr(f, FMCTRL0, ctrl0 & ~FMCTRL0_CE_MASK);
+	if (ret) {
+		dev_warn(f->dev, "direct read ID CE%u timed out, FMCSTAT %#x\n",
+			 ce, fmss_rd(f, FMCSTAT));
+		fmss_hw_reset(f);
+	}
+	return ret;
+}
+
+static void fmss_detect_geometry(struct fmss *f, struct device_node *np)
+{
+	u8 id0[8], id[8];
+	u32 bitmap = 0, page_sz = 8192, blk_sz = 1024 * 1024, blocks = 4148, ce;
+
+	f->pages_per_block = 128;
+	f->blocks_per_ce = blocks;
+	fmss_lock(f);
+	if (!fmss_direct_readid(f, 0, id0) && id0[0] != 0x00 && id0[0] != 0xff) {
+		bitmap = BIT(0);
+		page_sz = 1024U << (id0[3] & 3);
+		blk_sz = (64U * 1024) << ((id0[3] >> 4) & 3);
+		if (id0[1] == 0xd7 || id0[1] == 0xd9)
+			blocks = 8296;
+		for (ce = 1; ce < 8; ce++) {
+			if (!fmss_direct_readid(f, ce, id) &&
+			    id[0] == id0[0] && id[1] == id0[1])
+				bitmap |= BIT(ce);
+		}
+		f->ce_bitmap = bitmap;
+		f->page_size = page_sz;
+		f->pages_per_block = blk_sz / page_sz;
+		f->blocks_per_ce = blocks;
+		f->expected_id = 0;
+	}
+	fmss_unlock(f);
+
+	of_property_read_u32(np, "apple,pages-per-block", &f->pages_per_block);
+	of_property_read_u32(np, "apple,blocks-per-ce", &f->blocks_per_ce);
+	f->chunks = f->page_size / FMSS_CHUNK;
+	f->pages_per_ce = f->blocks_per_ce * f->pages_per_block;
+}
 static int fmss_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -722,7 +801,7 @@ static int fmss_probe(struct platform_device *pdev)
 
 	f->ce_bitmap = 3;
 	of_property_read_u32(np, "apple,ce-bitmap", &f->ce_bitmap);
-	f->page_size = 8192;
+	f->page_size = 4096;
 	of_property_read_u32(np, "apple,page-size", &f->page_size);
 	if (f->page_size % FMSS_CHUNK || f->page_size > 4 * FMSS_CHUNK)
 		return -EINVAL;
@@ -744,11 +823,11 @@ static int fmss_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
-	f->data = dmam_alloc_coherent(dev, f->page_size, &f->data_dma, GFP_KERNEL);
+	/* f->data allocated after READID geometry detection */
 	f->lists = dmam_alloc_coherent(dev, LIST_WORDS * 4, &f->lists_dma, GFP_KERNEL);
 	f->idbuf = dmam_alloc_coherent(dev, 0x40, &f->idbuf_dma, GFP_KERNEL);
 	f->wlist = dmam_alloc_coherent(dev, 16 * 4, &f->wlist_dma, GFP_KERNEL);
-	if (!f->data || !f->lists || !f->idbuf || !f->wlist)
+	if (!f->lists || !f->idbuf || !f->wlist)
 		return -ENOMEM;
 
 	f->nclks = devm_clk_bulk_get_all(dev, &f->clks);
@@ -775,6 +854,13 @@ static int fmss_probe(struct platform_device *pdev)
 		dev_err(dev, "FMSS did not reset (is the clock gated?)\n");
 		return ret;
 	}
+
+	fmss_detect_geometry(f, np);
+	if (f->page_size % FMSS_CHUNK || f->page_size > 4 * FMSS_CHUNK)
+		return -EINVAL;
+	f->data = dmam_alloc_coherent(dev, f->page_size, &f->data_dma, GFP_KERNEL);
+	if (!f->data)
+		return -ENOMEM;
 
 	/* Optional: sequencer programs.  Without them only direct ID read works. */
 	f->fw_ok = !fmss_load_seq(f, &f->seq_reset, "reset") &&

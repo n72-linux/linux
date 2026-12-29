@@ -80,13 +80,14 @@ static uint32_t yaftl_logical_pages(const struct yaftl *y, uint32_t index_blocks
 static int yaftl_slot_table(struct yaftl *y, uint32_t *vpn, void *dst, uint32_t bytes)
 {
 	uint32_t pages = ceil_div(bytes, y->page_size), n;
+	uint32_t stride = y->stripe_pages / 128;	/* banks: the context is consecutive on one CE */
 	uint8_t *out = dst;
 
 	if (!dst) {
-		*vpn += pages;
+		*vpn += pages * stride;
 		return 0;
 	}
-	for (; pages; pages--, ++*vpn) {
+	for (; pages; pages--, *vpn += stride) {
 		if (yaftl_cxt_read(y, *vpn, y->pagebuf, NULL) != NAND_OK)
 			return -1;
 		n = bytes < y->page_size ? bytes : y->page_size;
@@ -123,9 +124,9 @@ static int yaftl_load_cxt(struct yaftl *y, uint32_t slot, uint32_t *offered_pct)
 	y->cxt_usn = sp.usn;
 
 	/* past the header, the two open blocks' tables of contents and the statistics */
-	vpn = slot + 1 + 2 * y->toc_pages_per_block + 1;
-	if (yaftl_slot_table(y, &vpn, y->toc_index_page, y->toc_array_len * 4) ||
-	    yaftl_slot_table(y, &vpn, y->block_status, y->num_blocks) ||
+	vpn = slot + (1 + 2 * y->toc_pages_per_block + 1) * (y->stripe_pages / 128);
+	if (yaftl_slot_table(y, &vpn, y->block_status, y->num_blocks) ||
+	    yaftl_slot_table(y, &vpn, y->toc_index_page, y->toc_array_len * 4) ||
 	    yaftl_slot_table(y, &vpn, NULL, y->num_blocks * 2) ||	/* read counts */
 	    yaftl_slot_table(y, &vpn, y->erase_count, y->num_blocks * 4))
 		return -1;
@@ -174,26 +175,43 @@ static uint32_t yaftl_clean_slot(struct yaftl *y, uint32_t blk)
 /* [Y3]-[Y5] Use control block @blk's clean context, if it has one. 0 or -1. */
 static int yaftl_use_cxt(struct yaftl *y, uint32_t blk, uint32_t *offered_pct)
 {
-	uint32_t slot;
+    uint32_t best = YAFTL_VPN_NONE, best_usn = 0, i, k, usn;
+    uint32_t stride = y->stripe_pages / 128;   /* same CE, next page: 8 vpns */
 
-	if (yaftl_cxt_read(y, blk * y->stripe_pages, y->pagebuf, NULL) != NAND_OK ||
-	    memcmp(y->pagebuf, YAFTL_CXT_MAGIC, 4)) {
-		LOG(y->ops, "yaftl: control block %u does not begin with a context\n", blk);
-		return -1;
-	}
-	y->total_pages = yaftl_logical_pages(y, le32(y->pagebuf + YAFTL_CXT_INDEX_BLOCKS));
+    /* newest complete context copy in this control block: the header and the
+     * four pages after it (same CE, stride apart) all read back as written */
+    for (i = 0; i < y->stripe_pages; i++) {
+        uint32_t vpn = blk * y->stripe_pages + i;
+        int complete = 1;
 
-	slot = yaftl_clean_slot(y, blk);
-	if (slot == YAFTL_VPN_NONE) {
-		LOG(y->ops, "yaftl: control block %u has no clean context slot (iOS was not unmounted cleanly)\n", blk);
-		return -1;
-	}
-	y->cxt_page = slot;
-	if (yaftl_load_cxt(y, slot, offered_pct)) {
-		LOG(y->ops, "yaftl: the context at vpn %u cannot be used\n", slot);
-		return -1;
-	}
-	return 0;
+        if (yaftl_cxt_read(y, vpn, y->pagebuf, NULL) != NAND_OK ||
+            memcmp(y->pagebuf, YAFTL_CXT_MAGIC, 4))
+            continue;
+        for (k = 1; k <= 7 && complete; k++)
+            if (yaftl_cxt_read(y, vpn + k * stride, y->pagebuf, NULL) != NAND_OK)
+                complete = 0;
+        if (!complete)
+            continue;
+        yaftl_cxt_read(y, vpn, y->pagebuf, NULL);
+        usn = le32(y->pagebuf + 0x10);
+        if (best == YAFTL_VPN_NONE || usn > best_usn) {
+            best = vpn;
+            best_usn = usn;
+        }
+    }
+    if (best == YAFTL_VPN_NONE) {
+        LOG(y->ops, "yaftl: control block %u has no complete context\n", blk);
+        return -1;
+    }
+    yaftl_cxt_read(y, best, y->pagebuf, NULL);
+    y->total_pages = yaftl_logical_pages(y, le32(y->pagebuf + YAFTL_CXT_INDEX_BLOCKS));
+    y->cxt_page = best;
+    LOG(y->ops, "yaftl: using context at vpn %u (usn 0x%x)\n", best, best_usn);
+    if (yaftl_load_cxt(y, best, offered_pct)) {
+        LOG(y->ops, "yaftl: the context at vpn %u cannot be used\n", best);
+        return -1;
+    }
+    return 0;
 }
 
 int yaftl_open(struct yaftl *y, struct vfl *v, int allow_restore)
@@ -485,9 +503,16 @@ static void yaftl_scan_user(struct yaftl *y, uint32_t blk, int first, uint32_t *
 
 	closed = yaftl_read_btoc(y, blk, 0, btoc);
 	if (closed == 1) {
+		for (p = 0; p < data_pages; p++)
+			if (btoc[p] >= y->total_pages)
+				break;
+	}
+	if (closed == 1 && p == data_pages) {
 		y->blk_flags[blk] |= YBF_CLOSED;
 		list = btoc;
 	} else {
+		if (closed == 1)
+			y->blk_flags[blk] |= YBF_CLOSED;
 		for (p = 0; p < data_pages; p++) {
 			ret = vfl_read(y->vfl, base + p, y->pagebuf, &sp);
 			if (ret == NAND_OK && (sp.type & YAFTL_PG_USER) && sp.lpn < y->total_pages) {
@@ -496,7 +521,7 @@ static void yaftl_scan_user(struct yaftl *y, uint32_t blk, int first, uint32_t *
 				continue;
 			}
 			list[p] = YAFTL_VPN_NONE;
-			if (first) {		/* nothing after it counts */
+			if (closed != 1 && first) {
 				used = p;
 				break;
 			}
@@ -508,7 +533,6 @@ static void yaftl_scan_user(struct yaftl *y, uint32_t blk, int first, uint32_t *
 	}
 	for (p = data_pages; p-- > 0;) {
 		uint32_t lpn = list[p];
-
 		if (lpn < y->total_pages && y->l2v[lpn] == YAFTL_VPN_NONE)
 			y->l2v[lpn] = base + p;
 	}
@@ -638,8 +662,11 @@ int yaftl_restore(struct yaftl *y)
 		 */
 		for (p = 0; p < data_pages; p++) {
 			ret = vfl_read(y->vfl, base + p, y->pagebuf, &sp);
-			if (ret == NAND_BLANK)
+			if (ret == NAND_BLANK) {
+				if (p + 1 < y->vfl->g.banks)
+					continue;
 				break;
+			}
 			if (ret != NAND_OK)
 				continue;
 			if ((sp.type & YAFTL_PG_INDEX) && sp.lpn >= y->toc_array_len)
@@ -881,7 +908,7 @@ int yaftl_prepare_write(struct yaftl *y)
 		return 0;
 	if (!y->l2v || !y->valid || !ops->write_page || !ops->erase_block)
 		return YAFTL_EROFS;
-	if (y->index_blocks > 3) {
+	if (y->index_blocks > 8) {
 		LOG(ops, "yaftl: %u index blocks: not writing to this\n", y->index_blocks);
 		return YAFTL_EROFS;
 	}
@@ -1203,15 +1230,10 @@ static int yaftl_gc_block(struct yaftl *y, uint32_t blk)
 	int ret;
 
 	if (y->valid[blk]) {
-		if (y->blk_flags[blk] & YBF_CLOSED) {
-			if (yaftl_read_btoc(y, blk, 0, y->gc_btoc) != 1)
-				goto leave;
-		} else {
-			for (p = 0; p < data_pages; p++) {
-				ret = vfl_read(y->vfl, base + p, y->gcbuf, &sp);
-				y->gc_btoc[p] = ret == NAND_OK && (sp.type & YAFTL_PG_USER) ?
-						sp.lpn : YAFTL_VPN_NONE;
-			}
+		for (p = 0; p < data_pages; p++) {
+			ret = vfl_read(y->vfl, base + p, y->gcbuf, &sp);
+			y->gc_btoc[p] = ret == NAND_OK && (sp.type & YAFTL_PG_USER) ?
+					sp.lpn : YAFTL_VPN_NONE;
 		}
 		/*
 		 * In the order of their logical pages, so that those of one

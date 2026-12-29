@@ -103,6 +103,8 @@ struct fmss {
 
 	u32 ce_bitmap;
 	u32 page_size;
+	u32 pages_per_block;
+	u32 blocks_per_ce;
 	u32 chunks;		/* page_size / 2048 */
 	u32 read_timing;	/* FMCTRL0 timing bits, from DT */
 	u32 expected_id;
@@ -146,6 +148,7 @@ void fmss_lock(struct fmss *f);
 void fmss_unlock(struct fmss *f);
 int fmss_hw_reset(struct fmss *f);
 int fmss_fmc_wait(struct fmss *f, u32 bit);
+int fmss_direct_readid(struct fmss *f, unsigned int ce, u8 id[8]);
 int fmss_run(struct fmss *f, const struct fmss_seq *seq, u32 *status);
 int fmss_read_page(struct fmss *f, u32 ce, u32 page);
 int fmss_erase_block(struct fmss *f, u32 ce, u32 block, bool for_ftl);

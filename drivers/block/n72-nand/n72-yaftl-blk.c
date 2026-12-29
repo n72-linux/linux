@@ -32,8 +32,6 @@
 #include "n72-yaftl-core.h"
 #include "s5l8720-fmss.h"
 
-#define N72_LBA_SIZE	8192		/* the GPT's logical block: one FTL page */
-#define N72_LBA_SECT	(N72_LBA_SIZE / SECTOR_SIZE)
 #define N72_MAX_PARTS	4
 #define N72_IMG_BLOCK	4096		/* HFS+ allocation block: what extents are made of */
 #define N72_MAX_EXTENTS	8192
@@ -70,6 +68,7 @@ struct n72_wb {
 struct n72_nand {
 	struct device *dev;
 	struct fmss *f;
+	u32 lba_size, lba_sect;
 	struct nand_ops ops;
 	struct vfl vfl;
 	struct yaftl ftl;
@@ -173,7 +172,7 @@ static int n72_wb_complete(struct n72_nand *nd, struct n72_wb *e)
 		return 0;
 	if (yaftl_read(&nd->ftl, e->lpn, nd->wb_tmp) < 0)
 		return -EIO;
-	for (s = 0; s < N72_LBA_SECT; s++)
+	for (s = 0; s < nd->lba_sect; s++)
 		if (!(e->have & BIT(s)))
 			memcpy(e->data + s * SECTOR_SIZE, nd->wb_tmp + s * SECTOR_SIZE,
 			       SECTOR_SIZE);
@@ -233,7 +232,7 @@ static int n72_wb_put(struct n72_nand *nd, u32 lpn, u32 off, const void *src, u3
 		e = &nd->wb[nd->wb_n];
 		e->lpn = lpn;
 		e->have = 0;
-		e->data = nd->wb_mem + (size_t)nd->wb_n * N72_LBA_SIZE;
+		e->data = nd->wb_mem + (size_t)nd->wb_n * nd->lba_size;
 		nd->wb_n++;
 	}
 	memcpy(e->data + off, src, n);
@@ -359,17 +358,17 @@ static blk_status_t n72_queue_rq(struct blk_mq_hw_ctx *hctx,
 					goto out;
 				}
 			} else {
-				if (sect >= p->nr_lbas * N72_LBA_SECT) {
+				if (sect >= p->nr_lbas * nd->lba_sect) {
 					st = BLK_STS_IOERR;
 					goto out;
 				}
-				dsect = p->first_lba * N72_LBA_SECT + sect;
-				run = p->nr_lbas * N72_LBA_SECT - sect;
+				dsect = p->first_lba * nd->lba_sect + sect;
+				run = p->nr_lbas * nd->lba_sect - sect;
 			}
-			lpn = div_u64(dsect, N72_LBA_SECT);
-			off = (dsect - (u64)lpn * N72_LBA_SECT) * SECTOR_SIZE;
+			lpn = div_u64(dsect, nd->lba_sect);
+			off = (dsect - (u64)lpn * nd->lba_sect) * SECTOR_SIZE;
 			n = min_t(u64, bv.bv_len - done, run * SECTOR_SIZE);
-			n = min_t(u32, n, N72_LBA_SIZE - off);
+			n = min_t(u32, n, nd->lba_size - off);
 
 			buf = bvec_kmap_local(&bv);
 			if (write) {
@@ -418,7 +417,7 @@ static int n72_add_disk(struct n72_nand *nd, struct n72_part *p, const char *nam
 {
 	struct queue_limits lim = {
 		.logical_block_size = image ? N72_IMG_BLOCK : SECTOR_SIZE,
-		.physical_block_size = image ? N72_LBA_SIZE : PAGE_SIZE,
+		.physical_block_size = image ? nd->lba_size : PAGE_SIZE,
 		.max_hw_sectors = 256,
 		.features = image ? BLK_FEAT_WRITE_CACHE | BLK_FEAT_FUA : 0,
 	};
@@ -473,13 +472,13 @@ static int n72_scan_gpt(struct n72_nand *nd)
 	entries_lba = get_unaligned_le64(hdr + 72);
 	nentries = get_unaligned_le32(hdr + 80);
 	esize = get_unaligned_le32(hdr + 84);
-	if (esize < 128 || esize > N72_LBA_SIZE || nentries > 128)
+	if (esize < 128 || esize > nd->lba_size || nentries > 128)
 		return -EINVAL;
 
 	for (i = 0; i < nentries && nd->nfound < N72_MAX_PARTS; i++) {
 		u64 byte = (u64)i * esize;
-		u32 lpn = entries_lba + div_u64(byte, N72_LBA_SIZE);
-		u32 off = byte - (u64)(lpn - entries_lba) * N72_LBA_SIZE;
+		u32 lpn = entries_lba + div_u64(byte, nd->lba_size);
+		u32 off = byte - (u64)(lpn - entries_lba) * nd->lba_size;
 		char name[24];
 		u64 first, last;
 		const u8 *e;
@@ -566,8 +565,8 @@ static int n72_img_rw(struct n72_nand *nd)
 			return -EIO;
 	}
 	if (!nd->wb_mem) {
-		nd->wb_mem = vmalloc((size_t)N72_WB_PAGES * N72_LBA_SIZE);
-		nd->wb_tmp = kmalloc(N72_LBA_SIZE, GFP_KERNEL);
+		nd->wb_mem = vmalloc((size_t)N72_WB_PAGES * nd->lba_size);
+		nd->wb_tmp = kmalloc(nd->lba_size, GFP_KERNEL);
 		if (!nd->wb_mem || !nd->wb_tmp)
 			return -ENOMEM;
 	}
@@ -625,8 +624,8 @@ static ssize_t image_store(struct device *dev, struct device_attribute *attr,
 			for (i = 0; i < nd->nfound; i++) {
 				if (strcmp(nd->found[i].name, name))
 					continue;
-				nd->img_base = nd->found[i].first * N72_LBA_SECT;
-				nd->img_limit = (nd->found[i].last + 1) * N72_LBA_SECT;
+				nd->img_base = nd->found[i].first * nd->lba_sect;
+				nd->img_limit = (nd->found[i].last + 1) * nd->lba_sect;
 				ret = 0;
 			}
 			if (!ret && !nd->ext) {
@@ -749,8 +748,8 @@ static ssize_t ftl_test_store(struct device *dev, struct device_attribute *attr,
 		return -ERANGE;
 	if (!verify && !fmss_ftl_write_enabled())
 		return -EPERM;
-	data = kmalloc(N72_LBA_SIZE, GFP_KERNEL);
-	rd = kmalloc(N72_LBA_SIZE, GFP_KERNEL);
+	data = kmalloc(nd->lba_size, GFP_KERNEL);
+	rd = kmalloc(nd->lba_size, GFP_KERNEL);
 	if (!data || !rd) {
 		kfree(data);
 		kfree(rd);
@@ -764,7 +763,7 @@ static ssize_t ftl_test_store(struct device *dev, struct device_attribute *attr,
 	if (!verify)
 		nd->ftl.idx_dirty_max = nd->ftl.idx_dirty_burst = N72_IDX_STALE_MAX;
 	for (i = 0; i < n && !ret && !verify; i++) {
-		for (j = 0; j < N72_LBA_SIZE; j++)
+		for (j = 0; j < nd->lba_size; j++)
 			data[j] = ftl_test_byte(lpn + i, seed, j);
 		ret = yaftl_write(&nd->ftl, lpn + i, data);
 	}
@@ -774,11 +773,11 @@ static ssize_t ftl_test_store(struct device *dev, struct device_attribute *attr,
 		for (i = 0; i < n; i++) {
 			int r = yaftl_read(&nd->ftl, lpn + i, rd);
 
-			for (j = 0; j < N72_LBA_SIZE; j++)
+			for (j = 0; j < nd->lba_size; j++)
 				data[j] = ftl_test_byte(lpn + i, seed, j);
 			if (r == NAND_BLANK)
 				blank++;
-			else if (r != NAND_OK || memcmp(rd, data, N72_LBA_SIZE))
+			else if (r != NAND_OK || memcmp(rd, data, nd->lba_size))
 				bad++;
 		}
 		scnprintf(ftl_test_result, sizeof(ftl_test_result),
@@ -883,7 +882,7 @@ static int n72_add_disks(struct n72_nand *nd)
 
 	dev_info(nd->dev, "YAFTL: %u logical pages (%llu MiB), %s context usn %#x\n",
 		 nd->ftl.total_pages,
-		 ((u64)nd->ftl.total_pages * N72_LBA_SIZE) >> 20,
+		 ((u64)nd->ftl.total_pages * nd->lba_size) >> 20,
 		 nd->ftl.clean ? "clean" : "rebuilt (stale)", nd->ftl.cxt_usn);
 	if (!nd->ftl.clean)
 		dev_info(nd->dev, "YAFTL: %u user, %u index, %u free blocks\n",
@@ -907,12 +906,12 @@ static int n72_add_disks(struct n72_nand *nd)
 
 		p->first_lba = fp->first;
 		p->nr_lbas = fp->last - fp->first + 1;
-		ret = n72_add_disk(nd, p, fp->name, p->nr_lbas * N72_LBA_SECT, false);
+		ret = n72_add_disk(nd, p, fp->name, p->nr_lbas * nd->lba_sect, false);
 		if (ret)
 			return ret;
 		dev_dbg(nd->dev, "%s: LBA %llu-%llu (%llu MiB), read-only\n",
 			p->disk->disk_name, fp->first, fp->last,
-			(p->nr_lbas * N72_LBA_SIZE) >> 20);
+			(p->nr_lbas * nd->lba_size) >> 20);
 	}
 	return 0;
 }
@@ -939,8 +938,8 @@ static void n72_restore_work(struct work_struct *w)
 
 int n72_yaftl_attach(struct device *dev, struct fmss *f)
 {
-	static const struct nand_geom geom = {
-		.page_size = 8192, .pages_per_block = 128, .ce_blocks = 4148, .chip_enables = 2,
+	const struct nand_geom geom = {
+		.page_size = f->page_size, .pages_per_block = f->pages_per_block, .ce_blocks = f->blocks_per_ce, .chip_enables = hweight32(f->ce_bitmap),
 	};
 	struct n72_nand *nd;
 	int ret;
@@ -950,10 +949,12 @@ int n72_yaftl_attach(struct device *dev, struct fmss *f)
 		return -ENOMEM;
 	nd->dev = dev;
 	nd->f = f;
+	nd->lba_size = f->page_size;
+	nd->lba_sect = nd->lba_size / SECTOR_SIZE;
 	mutex_init(&nd->lock);
 	INIT_DELAYED_WORK(&nd->wb_work, n72_wb_work);
 	nd->page_lpn = U32_MAX;
-	nd->page = devm_kmalloc(dev, N72_LBA_SIZE, GFP_KERNEL);
+	nd->page = devm_kmalloc(dev, nd->lba_size, GFP_KERNEL);
 	if (!nd->page)
 		return -ENOMEM;
 	nd->ops.ctx = nd;

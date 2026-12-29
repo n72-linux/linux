@@ -96,7 +96,7 @@ struct yaftl_spare {
 
 #define VFL_POOL_FREE		0xfff0	/* pool map: the reserve block is not in use */
 
-#define VFL_MAX_CE 2
+#define VFL_MAX_CE 4
 
 /* stand_in[] values that are not block numbers */
 #define VFL_GOOD	0xffff		/* the block is used as it is */
